@@ -1,0 +1,179 @@
+---
+title: "What Drives Rent in Sydney? Linear Regression and ANOVA in R"
+output:
+  github_document:
+    toc: true
+    fig_width: 8
+    fig_height: 4.5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.path = "images/")
+options(width = 110)
+```
+
+## Objective
+
+Use **statistical modelling** to measure how much weekly rent in Sydney depends on **bedrooms, dwelling type and location**, and test whether the differences between groups are statistically significant.
+
+**Data:** NSW Fair Trading **rental bond lodgements** from the NSW Government open data portal. Every new residential tenancy in NSW must lodge a bond, recording the weekly rent, dwelling type, bedrooms and postcode. I use a random sample of **30,000 new Greater Sydney tenancies that started in FY2015–16** (see `prepare_data.py`).
+
+**Methods:** descriptive statistics, one-way and two-way ANOVA, Tukey post-hoc tests, a non-parametric check (Kruskal–Wallis), and multiple linear regression on log rent with diagnostics.
+
+## 1. Load and explore
+
+```{r load}
+library(readr)
+library(dplyr)
+library(ggplot2)
+theme_set(theme_minimal(base_size = 12))
+
+rent <- read_csv("data/sydney_new_bonds_fy2016_sample.csv", show_col_types = FALSE) %>%
+  mutate(dwelling = factor(dwelling, levels = c("Flat/Unit", "Townhouse/Terrace", "House")),
+         bedrooms_f = factor(bedrooms),
+         region = factor(region))
+glimpse(rent)
+summary(rent$weekly_rent)
+```
+
+```{r by-group}
+rent %>%
+  group_by(dwelling, bedrooms) %>%
+  summarise(n = n(), median_rent = median(weekly_rent), mean_rent = round(mean(weekly_rent)), .groups = "drop")
+```
+
+```{r distribution}
+ggplot(rent, aes(weekly_rent)) +
+  geom_histogram(bins = 60, fill = "steelblue") +
+  scale_x_continuous(limits = c(0, 2000)) +
+  labs(title = "Weekly rent is right-skewed", x = "Weekly rent ($)", y = "Tenancies")
+```
+
+Rents are right-skewed, so the models use **log(rent)**. That makes the residuals closer to normal and lets coefficients be read as **percentage effects**.
+
+```{r bedrooms-plot}
+ggplot(rent, aes(bedrooms_f, weekly_rent, fill = dwelling)) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  coord_cartesian(ylim = c(0, 1500)) +
+  labs(title = "Rent by bedrooms and dwelling type", x = "Bedrooms", y = "Weekly rent ($)", fill = NULL)
+```
+
+```{r region-plot, fig.height=6}
+rent %>%
+  group_by(region) %>%
+  summarise(median_rent = median(weekly_rent), n = n()) %>%
+  ggplot(aes(reorder(region, median_rent), median_rent)) +
+  geom_col(fill = "darkorange") + coord_flip() +
+  labs(title = "Median weekly rent by region (all dwellings)", x = NULL, y = "Median weekly rent ($)")
+```
+
+## 2. One-way ANOVA: does rent differ by dwelling type?
+
+**H0:** mean log rent is the same for flats, townhouses and houses. **H1:** at least one differs.
+
+```{r anova1}
+aov_dwelling <- aov(log(weekly_rent) ~ dwelling, data = rent)
+summary(aov_dwelling)
+TukeyHSD(aov_dwelling)
+```
+
+The raw comparison is misleading, though: houses usually have more bedrooms *and* sit in cheaper outer suburbs. I need to control for those factors.
+
+## 3. Two-way ANOVA: bedrooms and dwelling type together
+
+```{r anova2}
+aov_two <- aov(log(weekly_rent) ~ bedrooms_f * dwelling, data = rent)
+summary(aov_two)
+```
+
+```{r interaction-plot}
+rent %>%
+  group_by(bedrooms_f, dwelling) %>%
+  summarise(mean_log = mean(log(weekly_rent)), .groups = "drop") %>%
+  ggplot(aes(bedrooms_f, exp(mean_log), colour = dwelling, group = dwelling)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  labs(title = "Interaction plot: geometric mean rent", x = "Bedrooms", y = "Weekly rent ($)", colour = NULL)
+```
+
+## 4. Robustness check: Kruskal–Wallis
+
+ANOVA assumes roughly normal residuals and equal variances. Kruskal–Wallis is a rank-based test that doesn't need those assumptions.
+
+```{r kruskal}
+kruskal.test(weekly_rent ~ dwelling, data = rent)
+kruskal.test(weekly_rent ~ region, data = rent)
+```
+
+## 5. Multiple linear regression
+
+$$\log(\text{rent}) = \beta_0 + \beta_1 \cdot \text{bedrooms} + \text{dwelling type} + \text{region} + \text{month} + \varepsilon$$
+
+```{r regression}
+rent <- rent %>% mutate(region = relevel(region, ref = "Blacktown & Blue Mountains"))
+model <- lm(log(weekly_rent) ~ bedrooms + dwelling + region + month, data = rent)
+s <- summary(model)
+cat("R-squared:", round(s$r.squared, 3), " | Adjusted R-squared:", round(s$adj.r.squared, 3), "\n")
+```
+
+```{r coefficients}
+coefs <- as.data.frame(s$coefficients) %>%
+  tibble::rownames_to_column("term") %>%
+  filter(!grepl("month|Intercept", term)) %>%
+  transmute(term,
+            estimate = round(Estimate, 3),
+            pct_effect_on_rent = round(100 * (exp(Estimate) - 1), 1),
+            p_value = signif(`Pr(>|t|)`, 3)) %>%
+  arrange(desc(pct_effect_on_rent))
+coefs
+```
+
+```{r coef-plot, fig.height=6}
+coefs %>%
+  filter(grepl("region", term)) %>%
+  mutate(term = sub("region", "", term)) %>%
+  ggplot(aes(reorder(term, pct_effect_on_rent), pct_effect_on_rent)) +
+  geom_col(fill = "seagreen") + coord_flip() +
+  labs(title = "Rent premium by region vs Blacktown & Blue Mountains",
+       subtitle = "Same bedrooms and dwelling type (regression estimate)",
+       x = NULL, y = "% difference in weekly rent")
+```
+
+### Model diagnostics
+
+```{r diagnostics, fig.height=7}
+par(mfrow = c(2, 2))
+plot(model, which = 1:4, pch = ".", col = rgb(0, 0, 1, 0.3))
+par(mfrow = c(1, 1))
+```
+
+```{r validation}
+set.seed(42)
+idx <- sample(nrow(rent), 0.8 * nrow(rent))
+fit <- lm(log(weekly_rent) ~ bedrooms + dwelling + region + month, data = rent[idx, ])
+pred <- exp(predict(fit, rent[-idx, ]))
+actual <- rent$weekly_rent[-idx]
+cat("Hold-out R-squared (log scale):", round(cor(log(pred), log(actual))^2, 3), "\n")
+cat("Median absolute % error:", round(100 * median(abs(pred - actual) / actual), 1), "%\n")
+```
+
+## 6. Findings
+
+```{r findings, include=FALSE}
+bed <- coefs$pct_effect_on_rent[coefs$term == "bedrooms"]
+house <- coefs$pct_effect_on_rent[coefs$term == "dwellingHouse"]
+town <- coefs$pct_effect_on_rent[coefs$term == "dwellingTownhouse/Terrace"]
+top_region <- coefs %>% filter(grepl("region", term)) %>% slice_max(pct_effect_on_rent, n = 1)
+```
+
+1. **Bedrooms:** each extra bedroom adds about **`r bed`%** to weekly rent, holding location and dwelling type constant.
+2. **Dwelling type matters much less than it seems.** Before controlling for anything, townhouses rent for about 12% more than flats and houses about 6% more (one-way ANOVA). But once bedrooms and region are held constant, the effect almost disappears: a house is about **`r house`%** and a townhouse about **`r town`%** different from a comparable flat. Tenants mainly pay for **bedrooms and location**, not dwelling type. The significant bedrooms × dwelling interaction shows the bedroom premium also varies by dwelling type.
+3. **Location is the biggest driver.** The most expensive region, **`r sub("region", "", top_region$term)`**, rents for about **`r top_region$pct_effect_on_rent`%** more than Blacktown & Blue Mountains for the same property.
+4. **Statistical significance:** ANOVA, Tukey and Kruskal–Wallis tests all find significant differences (p < 0.001). With 30,000 tenancies, though, even tiny effects are significant, which is why the **effect sizes** above matter more than the p-values.
+5. **Model fit:** bedrooms, dwelling type, region and month explain about **`r round(100 * s$r.squared)`%** of the variation in log rent (adjusted R² = `r round(s$adj.r.squared, 3)`). The rest reflects things the bond data doesn't record, such as size, condition, parking and views.
+
+## Limitations
+
+- Data covers FY2015–16, so absolute rents are lower than today. The *relative* effects (bedrooms, dwelling type, location) are what matter for this analysis.
+- Regions are approximate postcode groupings, not official boundaries.
+- With 30,000 observations even small differences are "significant", so I focus on **effect sizes** (% differences), not just p-values.
+- Residual diagnostics show some heavy tails (luxury rentals). Robust regression or quantile regression would be natural next steps.
