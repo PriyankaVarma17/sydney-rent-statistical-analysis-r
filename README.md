@@ -37,3 +37,7 @@ rmarkdown::render("rent_analysis.Rmd")
 
 ## Tools
 R · dplyr · ggplot2 · base R stats (`aov`, `TukeyHSD`, `kruskal.test`, `lm`) · R Markdown · Python (data preparation)
+
+## Author
+
+**Priyanka Varma**, Data Scientist based in Sydney, Australia · [GitHub](https://github.com/PriyankaVarma17) · [LinkedIn](https://www.linkedin.com/in/priyanka-varma-177865290)
